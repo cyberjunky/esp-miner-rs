@@ -539,11 +539,7 @@ pub const SWARM_COLOR: &str = "red";
     feature = "bitaxe-207"
 ))]
 pub const SWARM_COLOR: &str = "purple";
-#[cfg(any(
-    feature = "bitaxe-302",
-    feature = "bitaxe-303",
-    feature = "lucky-lv08"
-))]
+#[cfg(any(feature = "bitaxe-302", feature = "bitaxe-303", feature = "lucky-lv08"))]
 pub const SWARM_COLOR: &str = "orange";
 #[cfg(any(
     feature = "bitaxe-400",

@@ -281,7 +281,10 @@ mod pmbus {
             let mut ok = true;
             for (tps, address) in self.tps.iter_mut().zip(board::TPS546_ADDRESSES) {
                 if let Err(e) = tps.set_vout_command(vout).await {
-                    error!("setting the output of the TPS546 at {:x} failed: {}", address, e);
+                    error!(
+                        "setting the output of the TPS546 at {:x} failed: {}",
+                        address, e
+                    );
                     ok = false;
                 }
             }
@@ -328,7 +331,10 @@ mod pmbus {
                         address,
                         op.to_raw()
                     ),
-                    Err(e) => warn!("reading the TPS546 at {:x} OPERATION failed: {}", address, e),
+                    Err(e) => warn!(
+                        "reading the TPS546 at {:x} OPERATION failed: {}",
+                        address, e
+                    ),
                 }
             }
             info!(
@@ -477,7 +483,12 @@ mod pmbus {
 
     /// Whether each of the `phases` phases of `tps` carries at least `min_a`, read one phase at a
     /// time (PHASE then READ_IOUT); the PHASE setting is restored after.
-    async fn phases_carry(tps: &mut Tps546<BusDevice>, address: u8, phases: u8, min_a: f32) -> bool {
+    async fn phases_carry(
+        tps: &mut Tps546<BusDevice>,
+        address: u8,
+        phases: u8,
+        min_a: f32,
+    ) -> bool {
         let Ok(original) = tps.get_phase().await else {
             error!("reading PHASE of the TPS546 at {:x} failed", address);
             return false;
@@ -509,7 +520,10 @@ mod pmbus {
             }
         }
         if tps.set_phase(original).await.is_err() {
-            error!("restoring PHASE {:#04x} of the TPS546 at {:x} failed", original, address);
+            error!(
+                "restoring PHASE {:#04x} of the TPS546 at {:x} failed",
+                original, address
+            );
             ok = false;
         }
         ok
