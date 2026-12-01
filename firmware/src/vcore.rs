@@ -252,6 +252,8 @@ mod pmbus {
         tps: Regulators,
         /// ASIC power enable, active high, on the boards that have one.
         enable: Option<Output<'static>>,
+        /// Whether the regulators were turned on and not off since.
+        on: bool,
     }
 
     impl Vcore {
@@ -262,6 +264,7 @@ mod pmbus {
                     Tps546::new(PmbusAdaptor::new(SmbusAdaptor::new(bus())), address)
                 }),
                 enable,
+                on: false,
             }
         }
 
@@ -323,6 +326,7 @@ mod pmbus {
                 self.off().await;
                 return false;
             }
+            self.on = true;
             for (tps, address) in self.tps.iter_mut().zip(board::TPS546_ADDRESSES) {
                 match tps.get_operation().await {
                     Ok(op) if op.on => {}
@@ -369,6 +373,7 @@ mod pmbus {
         }
 
         pub async fn off(&mut self) {
+            self.on = false;
             if let Some(enable) = &mut self.enable {
                 enable.set_low();
             }
@@ -405,10 +410,12 @@ mod pmbus {
         }
 
         /// Logs the regulator readings with the ASIC temperature, and returns them: the output
-        /// power of the regulators plus [`board::POWER_OFFSET_W`] for the rest of the board (or
-        /// [`board::POWER_OFFSET_IDLE_W`] with the output off), the input voltage, the output
-        /// voltage of each voltage domain and the output current; the highest input voltage,
-        /// output voltage and temperature of the regulators, and the sum of their currents.
+        /// power of the regulators plus [`board::POWER_OFFSET_W`] for the rest of the board, the
+        /// input voltage, the output voltage of each voltage domain and the output current; the
+        /// highest input voltage, output voltage and temperature of the regulators, and the sum of
+        /// their currents. No fault while turned off, as while paused: the status word then only
+        /// says the regulator is off, which would be logged at every reading. A regulator that
+        /// turned itself off on a fault is still reported.
         pub async fn log(&mut self, asic_temp: f32) -> Reading {
             let (mut power, mut current) = (0.0_f32, 0.0_f32);
             let (mut vin_max, mut vout_max, mut temp_max) = (0.0_f32, 0.0_f32, f32::MIN);
@@ -444,24 +451,17 @@ mod pmbus {
                 (vin_max * 1000.0) as u32,
                 temp_max
             );
-            let offset = if vout_max < OUTPUT_OFF_V {
-                board::POWER_OFFSET_IDLE_W
-            } else {
-                board::POWER_OFFSET_W
-            };
+            let fault = if self.on { self.fault().await } else { None };
             Reading {
-                power_w: Some(power + offset),
+                power_w: Some(power + board::POWER_OFFSET_W),
                 vin_v: Some(vin_max),
                 vcore_v: Some(vout_max / board::VOLTAGE_DOMAINS as f32),
                 current_a: Some(current),
                 vr_temp_c: Some(temp_max),
-                fault: self.fault().await,
+                fault,
             }
         }
     }
-
-    /// An output below this is off (V).
-    const OUTPUT_OFF_V: f32 = 0.1;
 
     /// Whether IC_DEVICE_ID is a TPS546D24A or TPS546D24S.
     async fn identify(tps: &mut Tps546<BusDevice>) -> bool {

@@ -363,13 +363,14 @@ pub const POWER_OFFSET_W: f32 = 0.0;
 #[cfg(feature = "lucky-lv08")]
 pub const POWER_OFFSET_W: f32 = 18.0;
 
-/// Power of the rest of the board while the regulators are off (paused), when it is far below
-/// [`POWER_OFFSET_W`] (W): the LV08 then only feeds the ESP32, the display and the fans, about 3 W
-/// at the plug with the fans at 30 %.
+/// The board's power while the chips are off (paused, cooling down), where its reading would only
+/// be [`POWER_OFFSET_W`] (W): a base, plus the fans' power at full speed scaled by their duty.
+/// The LV08's, measured at the plug by its C firmware: about 1 W, and 7 W for the fans at 100 %
+/// (3 W at 30 %). `None` keeps the reading.
 #[cfg(feature = "lucky-lv08")]
-pub const POWER_OFFSET_IDLE_W: f32 = 3.0;
-#[cfg(all(feature = "vcore-tps546", not(feature = "lucky-lv08")))]
-pub const POWER_OFFSET_IDLE_W: f32 = POWER_OFFSET_W;
+pub const IDLE_POWER_W: Option<(f32, f32)> = Some((1.0, 7.0));
+#[cfg(not(feature = "lucky-lv08"))]
+pub const IDLE_POWER_W: Option<(f32, f32)> = None;
 
 /// ASIC difficulty (ticket mask) until a chain is up, which takes its own from its expected
 /// hashrate.

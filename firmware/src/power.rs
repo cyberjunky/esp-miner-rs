@@ -2,7 +2,8 @@
 //!
 //! The chips are powered while mining. Mining stops when paused from the web interface, and on
 //! overheat: then the core power is cut and the fan runs at full speed, and once cooled down the
-//! chips restart 100 mV and 100 MHz lower.
+//! chips restart 100 mV and 100 MHz lower. While paused the fans cool the heatsinks for a minute,
+//! then stop unless the board is warm.
 
 use core::cell::Cell;
 
@@ -65,8 +66,14 @@ const OVERHEAT_VOLTAGE_STEP_MV: u16 = 100;
 const OVERHEAT_FREQUENCY_STEP_MHZ: f32 = 100.0;
 const MIN_VOLTAGE_MV: u16 = 1000;
 const MIN_FREQUENCY_MHZ: f32 = 400.0;
-/// Fan duty while paused.
+/// Fan duty while paused: for [`PAUSED_FAN_COOLDOWN`] after the pause, to cool the heatsinks, then
+/// only while the board is warm, from [`IDLE_WARM_C`] until back below [`IDLE_COOL_C`] (the hotter
+/// of the regulator and chip or board temperature), or while neither can be read; else the fans
+/// stop.
 const PAUSED_FAN_PERCENT: f32 = 30.0;
+const PAUSED_FAN_COOLDOWN: Duration = Duration::from_secs(60);
+const IDLE_WARM_C: f32 = 45.0;
+const IDLE_COOL_C: f32 = 40.0;
 /// Periods without a chip temperature, the chips mining, after which the core power is cut.
 const TEMP_UNREADABLE_PERIODS: u32 = 10;
 
@@ -117,6 +124,9 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
     let mut periods: u32 = 0;
     let mut unreadable: u32 = 0;
     let mut last = Instant::now();
+    // since when paused, and whether the board is still warm while paused
+    let mut paused_since: Option<Instant> = None;
+    let mut idle_warm = false;
     loop {
         let event = select3(Timer::after(PERIOD), COMMAND.wait(), selftest::CHECK.wait()).await;
         if let Either3::Third(check) = event {
@@ -273,12 +283,34 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
             }
         }
 
+        if matches!(state, State::Paused) {
+            if paused_since.is_none() {
+                paused_since = Some(Instant::now());
+            }
+            let hottest = [Some(temp), vr_temp]
+                .into_iter()
+                .flatten()
+                .filter(|t| !t.is_nan())
+                .reduce(f32::max);
+            idle_warm = match hottest {
+                Some(t) if idle_warm => t >= IDLE_COOL_C,
+                Some(t) => t >= IDLE_WARM_C,
+                None => true,
+            };
+        } else {
+            paused_since = None;
+            idle_warm = false;
+        }
+        let paused_fan =
+            idle_warm || paused_since.is_some_and(|t| t.elapsed() < PAUSED_FAN_COOLDOWN);
+
         let fan = match state {
             State::Mining if selftest::fan_percent().is_some() => {
                 selftest::fan_percent().unwrap_or(100.0)
             }
             State::Cooling(_) => 100.0,
-            State::Paused => PAUSED_FAN_PERCENT,
+            State::Paused if paused_fan => PAUSED_FAN_PERCENT,
+            State::Paused => 0.0,
             State::Mining if auto_fan => pid.update(
                 temp,
                 f32::from(target),
@@ -309,7 +341,11 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
             s.fan_rpm = fan_rpm;
             s.fan2_rpm = fan2_rpm;
             s.fan_percent = fan;
-            s.power_w = reading.power_w;
+            // with the chips off the board may know its power better than its regulators
+            s.power_w = match board::IDLE_POWER_W {
+                Some((base, fans)) if !mining() => Some(base + fans * fan / 100.0),
+                _ => reading.power_w,
+            };
             s.vin_v = reading.vin_v;
             s.vcore_v = reading.vcore_v;
             s.current_a = reading.current_a;
