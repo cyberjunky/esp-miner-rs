@@ -19,6 +19,13 @@ built on [esp-hal] and [embassy].
 | [BitaxeGammaTurbo] | `801` | `bitaxe-gamma-turbo` | 2 × BM1370 | 2-phase TPS546, 12 V | EMC2103 |
 | [BitaxeNajaDuo] | `1201` | `bitaxe-naja-duo` | 2 × BM1373 in series | 2-phase TPS546, 12 V | EMC2103 |
 | [BitaxeGammaHex] | `1300` | `bitaxe-gamma-hex` | 6 × BM1370 in 2 domains | 4-phase TPS546, 12 V | EMC2103 |
+| Lucky Miner LV08 | (`302` in its stock firmware) | `lucky-lv08` | 9 × BM1366 in 1 domain | 3 × TPS546 in parallel, 12 V | EMC2302 (2 fans), 2 × TMP1075 |
+
+The LV08's stock firmware reports board 302, the BitaxeHex's number, but the boards differ: never
+flash a `bitaxe-302`/`bitaxe-hex` image on an LV08. It would set the regulator to 3.6 V for three
+domains in series, and the LV08's chips sit on one 1.2 V domain. The `lucky-lv08` build reports
+itself as `LV08` and its update page looks for `esp-miner-rs-lucky-lv08.bin`. Its board values
+follow the C firmware it runs today (ESP-Miner-LVXX), with VOUT_MAX at 1.4 V instead of 3 V.
 
 ### Status
 
