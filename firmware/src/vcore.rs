@@ -5,6 +5,7 @@
 //!   on the 5 V input.
 //! - `vcore-tps546` (Ultra 207, Supra 402 and later, Gamma, GammaTurbo): a TPS546D24A buck, or a
 //!   stack of them, driven over PMBus, which also measures its input, output and temperature.
+//!   The LV08 has three of them in parallel, at their own addresses, set and switched together.
 
 #[cfg(feature = "vcore-dac")]
 pub use dac::Vcore;
@@ -187,8 +188,6 @@ mod pmbus {
     use super::Reading;
     use crate::{board, power::BusDevice};
 
-    /// PMBus address of the TPS546.
-    const ADDRESS: u8 = 0x24;
     /// IC_DEVICE_ID of the TPS546D24A and of the TPS546D24S.
     const DEVICE_IDS: [[u8; 6]; 2] = [
         [0x54, 0x49, 0x54, 0x6D, 0x24, 0x41],
@@ -243,22 +242,32 @@ mod pmbus {
         pub iout_oc_fault: f32,
     }
 
+    /// The TPS546 regulators of the board, at [`board::TPS546_ADDRESSES`]: one, or several in
+    /// parallel on the same core supply (LV08), set and switched together.
+    type Regulators = [Tps546<BusDevice>; board::TPS546_ADDRESSES.len()];
+
+    type BusError = <BusDevice as embedded_hal_async::i2c::ErrorType>::Error;
+
     pub struct Vcore {
-        tps: Tps546<BusDevice>,
+        tps: Regulators,
         /// ASIC power enable, active high, on the boards that have one.
         enable: Option<Output<'static>>,
     }
 
     impl Vcore {
-        pub fn new(bus: BusDevice, enable: Option<Output<'static>>) -> Self {
+        /// `bus` gives a device on the I2C bus for each regulator.
+        pub fn new(mut bus: impl FnMut() -> BusDevice, enable: Option<Output<'static>>) -> Self {
             Self {
-                tps: Tps546::new(PmbusAdaptor::new(SmbusAdaptor::new(bus)), ADDRESS),
+                tps: board::TPS546_ADDRESSES.map(|address| {
+                    Tps546::new(PmbusAdaptor::new(SmbusAdaptor::new(bus())), address)
+                }),
                 enable,
             }
         }
 
         /// Moves the output to `volts` for each of the [`board::VOLTAGE_DOMAINS`] in series, the
-        /// regulator on. False when out of range or not written.
+        /// regulator on. False when out of range or not written; every regulator is written even
+        /// when one fails, so that they don't end up at different voltages.
         pub async fn set_voltage(&mut self, volts: f32) -> bool {
             let (config, _) = board::tps546();
             let vout = volts * board::VOLTAGE_DOMAINS as f32;
@@ -269,24 +278,26 @@ mod pmbus {
                 );
                 return false;
             }
-            match self.tps.set_vout_command(vout).await {
-                Ok(()) => {
-                    info!(
-                        "core voltage set to {} V (regulator output {} V)",
-                        volts, vout
-                    );
-                    true
-                }
-                Err(e) => {
-                    error!("setting the TPS546 output failed: {}", e);
-                    false
+            let mut ok = true;
+            for (tps, address) in self.tps.iter_mut().zip(board::TPS546_ADDRESSES) {
+                if let Err(e) = tps.set_vout_command(vout).await {
+                    error!("setting the output of the TPS546 at {:x} failed: {}", address, e);
+                    ok = false;
                 }
             }
+            if ok {
+                info!(
+                    "core voltage set to {} V (regulator output {} V)",
+                    volts, vout
+                );
+            }
+            ok
         }
 
-        /// Enables the ASIC power, configures the regulator with the output off, then sets the
-        /// output to `volts` for each of the [`board::VOLTAGE_DOMAINS`] in series and turns it on.
-        /// False when the core power stays off.
+        /// Enables the ASIC power, configures the regulators with their output off, then sets the
+        /// output to `volts` for each of the [`board::VOLTAGE_DOMAINS`] in series and turns them
+        /// on. False when the core power stays off: with one regulator missing or failing, all
+        /// stay off, as the others alone could not carry the chips.
         pub async fn on(&mut self, volts: f32) -> bool {
             let (config, frequency) = board::tps546();
             let vout = volts * board::VOLTAGE_DOMAINS as f32;
@@ -305,22 +316,20 @@ mod pmbus {
                 enable.set_high();
                 Timer::after(ENABLE_SETTLE).await;
             }
-            if !self.identify().await {
-                error!("no TPS546 found");
+            if !self.start(&config, frequency, vout).await {
+                self.off().await;
                 return false;
             }
-            if let Err(e) = self.configure(&config, frequency, vout).await {
-                error!("configuring the TPS546 failed: {}", e);
-                return false;
-            }
-            if let Err(e) = self.tps.set_operation(Operation::from_raw(0x80)).await {
-                error!("turning the TPS546 output on failed: {}", e);
-                return false;
-            }
-            match self.tps.get_operation().await {
-                Ok(op) if op.on => {}
-                Ok(op) => warn!("TPS546 OPERATION reads {:x} after turning on", op.to_raw()),
-                Err(e) => warn!("reading the TPS546 OPERATION failed: {}", e),
+            for (tps, address) in self.tps.iter_mut().zip(board::TPS546_ADDRESSES) {
+                match tps.get_operation().await {
+                    Ok(op) if op.on => {}
+                    Ok(op) => warn!(
+                        "the TPS546 at {:x} OPERATION reads {:x} after turning on",
+                        address,
+                        op.to_raw()
+                    ),
+                    Err(e) => warn!("reading the TPS546 at {:x} OPERATION failed: {}", address, e),
+                }
             }
             info!(
                 "core voltage set to {} V (regulator output {} V)",
@@ -329,12 +338,38 @@ mod pmbus {
             true
         }
 
+        /// Finds, configures and turns on every regulator, in that order; false at the first one
+        /// that fails.
+        async fn start(&mut self, config: &Tps546Config, frequency: f32, vout: f32) -> bool {
+            for (tps, address) in self.tps.iter_mut().zip(board::TPS546_ADDRESSES) {
+                if !identify(tps).await {
+                    error!("no TPS546 found at {:x}", address);
+                    return false;
+                }
+            }
+            for (tps, address) in self.tps.iter_mut().zip(board::TPS546_ADDRESSES) {
+                if let Err(e) = configure(tps, config, frequency, vout).await {
+                    error!("configuring the TPS546 at {:x} failed: {}", address, e);
+                    return false;
+                }
+            }
+            for (tps, address) in self.tps.iter_mut().zip(board::TPS546_ADDRESSES) {
+                if let Err(e) = tps.set_operation(Operation::from_raw(0x80)).await {
+                    error!("turning the TPS546 at {:x} on failed: {}", address, e);
+                    return false;
+                }
+            }
+            true
+        }
+
         pub async fn off(&mut self) {
             if let Some(enable) = &mut self.enable {
                 enable.set_low();
             }
-            if let Err(e) = self.tps.set_operation(Operation::from_raw(0x00)).await {
-                error!("turning the TPS546 output off failed: {}", e);
+            for (tps, address) in self.tps.iter_mut().zip(board::TPS546_ADDRESSES) {
+                if let Err(e) = tps.set_operation(Operation::from_raw(0x00)).await {
+                    error!("turning the TPS546 at {:x} off failed: {}", address, e);
+                }
             }
         }
 
@@ -343,205 +378,257 @@ mod pmbus {
             true
         }
 
-        /// Whether each of the `phases` phases carries at least `min_a`, read one phase at a
-        /// time (PHASE then READ_IOUT); the PHASE setting is restored after.
+        /// Whether each of the `phases` phases of every regulator carries at least `min_a`.
         pub async fn phases_carry(&mut self, phases: u8, min_a: f32) -> bool {
-            let Ok(original) = self.tps.get_phase().await else {
-                error!("reading PHASE failed");
-                return false;
-            };
-            let mut ok = true;
-            for phase in 0..phases {
-                let current = match self.tps.set_phase(phase).await {
-                    Ok(()) => self.tps.read_iout().await.ok(),
-                    Err(_) => None,
-                };
-                match current {
-                    Some(a) if a >= min_a => info!("phase {}: {} A", phase, a),
-                    Some(a) => {
-                        error!("phase {} carries {} A, less than {} A", phase, a, min_a);
-                        ok = false;
-                        break;
-                    }
-                    None => {
-                        error!("reading the current of phase {} failed", phase);
-                        ok = false;
-                        break;
-                    }
+            for (tps, address) in self.tps.iter_mut().zip(board::TPS546_ADDRESSES) {
+                if !phases_carry(tps, address, phases, min_a).await {
+                    return false;
                 }
             }
-            if self.tps.set_phase(original).await.is_err() {
-                error!("restoring PHASE {:#04x} failed", original);
-                ok = false;
-            }
-            ok
+            true
         }
 
-        /// The fault the regulator's status word reports, the most serious first.
+        /// The fault a regulator's status word reports, the most serious first.
         async fn fault(&mut self) -> Option<&'static str> {
-            let status = self.tps.get_status_word().await.ok()?;
-            let faults = [
-                (
-                    StatusWord::VOUT_OV_FAULT,
-                    "An output overvoltage fault has occurred",
-                ),
-                (
-                    StatusWord::IOUT_OC_FAULT,
-                    "An output overcurrent fault has occurred",
-                ),
-                (
-                    StatusWord::VIN_UV_FAULT,
-                    "An input undervoltage fault has occurred",
-                ),
-                (
-                    StatusWord::TEMPERATURE,
-                    "A temperature fault/warning has occurred",
-                ),
-                (StatusWord::OFF, "The voltage regulator is turned off"),
-            ];
-            let fault = faults
-                .iter()
-                .find(|(flag, _)| status.contains(*flag))
-                .map(|(_, message)| *message);
-            if let Some(message) = fault {
-                warn!("TPS546 status {:#06x}: {}", status.bits(), message);
+            for (tps, address) in self.tps.iter_mut().zip(board::TPS546_ADDRESSES) {
+                if let Some(message) = fault(tps, address).await {
+                    return Some(message);
+                }
             }
-            fault
+            None
         }
 
         /// Logs the regulator readings with the ASIC temperature, and returns them: the output
-        /// power plus [`board::POWER_OFFSET_W`] for the rest of the board, the input voltage, the
-        /// output voltage of each voltage domain and the output current.
+        /// power of the regulators plus [`board::POWER_OFFSET_W`] for the rest of the board (or
+        /// [`board::POWER_OFFSET_IDLE_W`] with the output off), the input voltage, the output
+        /// voltage of each voltage domain and the output current; the highest input voltage,
+        /// output voltage and temperature of the regulators, and the sum of their currents.
         pub async fn log(&mut self, asic_temp: f32) -> Reading {
-            match (
-                self.tps.read_vin().await,
-                self.tps.read_vout().await,
-                self.tps.read_iout().await,
-                self.tps.read_temperature().await,
-            ) {
-                (Ok(vin), Ok(vout), Ok(iout), Ok(temp)) => {
-                    info!(
-                        "ASIC {} °C, core {} mW ({} mV, {} mA), input {} mV, regulator {} °C",
-                        asic_temp,
-                        (vout * iout * 1000.0) as u32,
-                        (vout * 1000.0) as u32,
-                        (iout * 1000.0) as u32,
-                        (vin * 1000.0) as u32,
-                        temp
-                    );
-                    Reading {
-                        power_w: Some(vout * iout + board::POWER_OFFSET_W),
-                        vin_v: Some(vin),
-                        vcore_v: Some(vout / board::VOLTAGE_DOMAINS as f32),
-                        current_a: Some(iout),
-                        vr_temp_c: Some(temp),
-                        fault: self.fault().await,
+            let (mut power, mut current) = (0.0_f32, 0.0_f32);
+            let (mut vin_max, mut vout_max, mut temp_max) = (0.0_f32, 0.0_f32, f32::MIN);
+            for (tps, address) in self.tps.iter_mut().zip(board::TPS546_ADDRESSES) {
+                match (
+                    tps.read_vin().await,
+                    tps.read_vout().await,
+                    tps.read_iout().await,
+                    tps.read_temperature().await,
+                ) {
+                    (Ok(vin), Ok(vout), Ok(iout), Ok(temp)) => {
+                        power += vout * iout;
+                        current += iout;
+                        vin_max = vin_max.max(vin);
+                        vout_max = vout_max.max(vout);
+                        temp_max = temp_max.max(temp);
+                    }
+                    _ => {
+                        warn!(
+                            "ASIC {} °C, reading the TPS546 at {:x} failed",
+                            asic_temp, address
+                        );
+                        return Reading::default();
                     }
                 }
-                _ => {
-                    warn!("ASIC {} °C, reading the TPS546 failed", asic_temp);
-                    Reading::default()
-                }
             }
-        }
-
-        /// Whether IC_DEVICE_ID is a TPS546D24A or TPS546D24S.
-        async fn identify(&mut self) -> bool {
-            Timer::after(ID_FIRST_DELAY).await;
-            for _ in 0..ID_ATTEMPTS {
-                if let Ok(id) = self.tps.get_ic_device_id().await {
-                    // The block starts with its byte count.
-                    if DEVICE_IDS
-                        .iter()
-                        .any(|known| id.get(1..) == Some(&known[..]))
-                    {
-                        return true;
-                    }
-                }
-                Timer::after(ID_RETRY_DELAY).await;
-            }
-            false
-        }
-
-        /// Writes every setting with the output at `volts`, the output staying off. Nothing is
-        /// stored in the NVM.
-        async fn configure(
-            &mut self,
-            config: &Tps546Config,
-            frequency_khz: f32,
-            volts: f32,
-        ) -> Result<(), <BusDevice as embedded_hal_async::i2c::ErrorType>::Error> {
             info!(
-                "TPS546: phase {:x}, {} kHz, VIN on {} V off {} V, VOUT {} V to {} V, IOUT warn {} A fault {} A",
-                config.phase,
-                frequency_khz,
-                config.vin_on,
-                config.vin_off,
-                config.vout_min,
-                config.vout_max,
-                config.iout_oc_warn,
-                config.iout_oc_fault
+                "ASIC {} °C, core {} mW ({} mV, {} mA), input {} mV, regulator {} °C",
+                asic_temp,
+                (power * 1000.0) as u32,
+                (vout_max * 1000.0) as u32,
+                (current * 1000.0) as u32,
+                (vin_max * 1000.0) as u32,
+                temp_max
             );
-            let tps = &mut self.tps;
-            tps.set_operation(Operation::from_raw(0x00)).await?;
-            // power conversion follows OPERATION and the CONTROL pin until configured
-            tps.set_on_off_config(OnOffConfig::from_raw(0x1F)).await?;
-            tps.init().await?;
-            // power conversion follows OPERATION only
-            tps.set_on_off_config(OnOffConfig::from_raw(0x1B)).await?;
-            tps.set_stack_config(StackConfig {
-                phase_count: config.stack,
-            })
-            .await?;
-            tps.set_sync_config(SyncConfig::from_raw(config.sync))
-                .await?;
-            tps.set_phase(config.phase).await?;
-            tps.set_frequency_switch(frequency_khz).await?;
-            if let Some(compensation) = config.compensation {
-                tps.set_compensation_config(CompensationConfig::from_bytes(compensation))
-                    .await?;
+            let offset = if vout_max < OUTPUT_OFF_V {
+                board::POWER_OFFSET_IDLE_W
+            } else {
+                board::POWER_OFFSET_W
+            };
+            Reading {
+                power_w: Some(power + offset),
+                vin_v: Some(vin_max),
+                vcore_v: Some(vout_max / board::VOLTAGE_DOMAINS as f32),
+                current_a: Some(current),
+                vr_temp_c: Some(temp_max),
+                fault: self.fault().await,
             }
-
-            if let Some(limit) = config.vin_uv_warn {
-                tps.set_vin_uv_warn_limit(limit).await?;
-            }
-            tps.set_vin_on(config.vin_on).await?;
-            tps.set_vin_off(config.vin_off).await?;
-            tps.set_vin_ov_fault_limit(config.vin_ov_fault).await?;
-            tps.set_vin_ov_fault_response(VIN_OV_FAULT_RESPONSE).await?;
-
-            tps.set_vout_scale_loop(config.vout_scale_loop).await?;
-            tps.set_vout_command(volts).await?;
-            tps.set_vout_max(config.vout_max).await?;
-            tps.set_vout_min(config.vout_min).await?;
-            tps.set_vout_ov_fault_limit(VOUT_OV_FAULT).await?;
-            tps.set_vout_ov_warn_limit(VOUT_OV_WARN).await?;
-            tps.set_vout_margin_high(VOUT_MARGIN_HIGH).await?;
-            tps.set_vout_margin_low(VOUT_MARGIN_LOW).await?;
-            tps.set_vout_uv_warn_limit(VOUT_UV_WARN).await?;
-            tps.set_vout_uv_fault_limit(VOUT_UV_FAULT).await?;
-
-            tps.set_iout_oc_warn_limit(config.iout_oc_warn).await?;
-            tps.set_iout_oc_fault_limit(config.iout_oc_fault).await?;
-            tps.set_iout_oc_fault_response(IOUT_OC_FAULT_RESPONSE)
-                .await?;
-
-            tps.set_ot_warn_limit(OT_WARN_C).await?;
-            tps.set_ot_fault_limit(OT_FAULT_C).await?;
-            tps.set_ot_fault_response(OT_FAULT_RESPONSE).await?;
-
-            tps.set_ton_delay(0.0).await?;
-            tps.set_ton_rise(TON_RISE_MS).await?;
-            tps.set_ton_max_fault_limit(0.0).await?;
-            tps.set_ton_max_fault_response(TON_MAX_FAULT_RESPONSE)
-                .await?;
-            tps.set_toff_delay(0.0).await?;
-            tps.set_toff_fall(0.0).await?;
-
-            // power up with the pin-detected settings, not the NVM ones
-            tps.set_pin_detect_override(PinDetectOverride::from_raw(0xFFFF))
-                .await?;
-            tps.clear_faults().await
         }
+    }
+
+    /// An output below this is off (V).
+    const OUTPUT_OFF_V: f32 = 0.1;
+
+    /// Whether IC_DEVICE_ID is a TPS546D24A or TPS546D24S.
+    async fn identify(tps: &mut Tps546<BusDevice>) -> bool {
+        Timer::after(ID_FIRST_DELAY).await;
+        for _ in 0..ID_ATTEMPTS {
+            if let Ok(id) = tps.get_ic_device_id().await {
+                // The block starts with its byte count.
+                if DEVICE_IDS
+                    .iter()
+                    .any(|known| id.get(1..) == Some(&known[..]))
+                {
+                    return true;
+                }
+            }
+            Timer::after(ID_RETRY_DELAY).await;
+        }
+        false
+    }
+
+    /// Whether each of the `phases` phases of `tps` carries at least `min_a`, read one phase at a
+    /// time (PHASE then READ_IOUT); the PHASE setting is restored after.
+    async fn phases_carry(tps: &mut Tps546<BusDevice>, address: u8, phases: u8, min_a: f32) -> bool {
+        let Ok(original) = tps.get_phase().await else {
+            error!("reading PHASE of the TPS546 at {:x} failed", address);
+            return false;
+        };
+        let mut ok = true;
+        for phase in 0..phases {
+            let current = match tps.set_phase(phase).await {
+                Ok(()) => tps.read_iout().await.ok(),
+                Err(_) => None,
+            };
+            match current {
+                Some(a) if a >= min_a => info!("TPS546 {:x} phase {}: {} A", address, phase, a),
+                Some(a) => {
+                    error!(
+                        "TPS546 {:x} phase {} carries {} A, less than {} A",
+                        address, phase, a, min_a
+                    );
+                    ok = false;
+                    break;
+                }
+                None => {
+                    error!(
+                        "reading the current of TPS546 {:x} phase {} failed",
+                        address, phase
+                    );
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if tps.set_phase(original).await.is_err() {
+            error!("restoring PHASE {:#04x} of the TPS546 at {:x} failed", original, address);
+            ok = false;
+        }
+        ok
+    }
+
+    /// The fault the status word of `tps` reports, the most serious first.
+    async fn fault(tps: &mut Tps546<BusDevice>, address: u8) -> Option<&'static str> {
+        let status = tps.get_status_word().await.ok()?;
+        let faults = [
+            (
+                StatusWord::VOUT_OV_FAULT,
+                "An output overvoltage fault has occurred",
+            ),
+            (
+                StatusWord::IOUT_OC_FAULT,
+                "An output overcurrent fault has occurred",
+            ),
+            (
+                StatusWord::VIN_UV_FAULT,
+                "An input undervoltage fault has occurred",
+            ),
+            (
+                StatusWord::TEMPERATURE,
+                "A temperature fault/warning has occurred",
+            ),
+            (StatusWord::OFF, "The voltage regulator is turned off"),
+        ];
+        let fault = faults
+            .iter()
+            .find(|(flag, _)| status.contains(*flag))
+            .map(|(_, message)| *message);
+        if let Some(message) = fault {
+            warn!(
+                "TPS546 {:x} status {:#06x}: {}",
+                address,
+                status.bits(),
+                message
+            );
+        }
+        fault
+    }
+
+    /// Writes every setting with the output at `volts`, the output staying off. Nothing is
+    /// stored in the NVM.
+    async fn configure(
+        tps: &mut Tps546<BusDevice>,
+        config: &Tps546Config,
+        frequency_khz: f32,
+        volts: f32,
+    ) -> Result<(), BusError> {
+        info!(
+            "TPS546: phase {:x}, {} kHz, VIN on {} V off {} V, VOUT {} V to {} V, IOUT warn {} A fault {} A",
+            config.phase,
+            frequency_khz,
+            config.vin_on,
+            config.vin_off,
+            config.vout_min,
+            config.vout_max,
+            config.iout_oc_warn,
+            config.iout_oc_fault
+        );
+        tps.set_operation(Operation::from_raw(0x00)).await?;
+        // power conversion follows OPERATION and the CONTROL pin until configured
+        tps.set_on_off_config(OnOffConfig::from_raw(0x1F)).await?;
+        tps.init().await?;
+        // power conversion follows OPERATION only
+        tps.set_on_off_config(OnOffConfig::from_raw(0x1B)).await?;
+        tps.set_stack_config(StackConfig {
+            phase_count: config.stack,
+        })
+        .await?;
+        tps.set_sync_config(SyncConfig::from_raw(config.sync))
+            .await?;
+        tps.set_phase(config.phase).await?;
+        tps.set_frequency_switch(frequency_khz).await?;
+        if let Some(compensation) = config.compensation {
+            tps.set_compensation_config(CompensationConfig::from_bytes(compensation))
+                .await?;
+        }
+
+        if let Some(limit) = config.vin_uv_warn {
+            tps.set_vin_uv_warn_limit(limit).await?;
+        }
+        tps.set_vin_on(config.vin_on).await?;
+        tps.set_vin_off(config.vin_off).await?;
+        tps.set_vin_ov_fault_limit(config.vin_ov_fault).await?;
+        tps.set_vin_ov_fault_response(VIN_OV_FAULT_RESPONSE).await?;
+
+        tps.set_vout_scale_loop(config.vout_scale_loop).await?;
+        tps.set_vout_command(volts).await?;
+        tps.set_vout_max(config.vout_max).await?;
+        tps.set_vout_min(config.vout_min).await?;
+        tps.set_vout_ov_fault_limit(VOUT_OV_FAULT).await?;
+        tps.set_vout_ov_warn_limit(VOUT_OV_WARN).await?;
+        tps.set_vout_margin_high(VOUT_MARGIN_HIGH).await?;
+        tps.set_vout_margin_low(VOUT_MARGIN_LOW).await?;
+        tps.set_vout_uv_warn_limit(VOUT_UV_WARN).await?;
+        tps.set_vout_uv_fault_limit(VOUT_UV_FAULT).await?;
+
+        tps.set_iout_oc_warn_limit(config.iout_oc_warn).await?;
+        tps.set_iout_oc_fault_limit(config.iout_oc_fault).await?;
+        tps.set_iout_oc_fault_response(IOUT_OC_FAULT_RESPONSE)
+            .await?;
+
+        tps.set_ot_warn_limit(OT_WARN_C).await?;
+        tps.set_ot_fault_limit(OT_FAULT_C).await?;
+        tps.set_ot_fault_response(OT_FAULT_RESPONSE).await?;
+
+        tps.set_ton_delay(0.0).await?;
+        tps.set_ton_rise(TON_RISE_MS).await?;
+        tps.set_ton_max_fault_limit(0.0).await?;
+        tps.set_ton_max_fault_response(TON_MAX_FAULT_RESPONSE)
+            .await?;
+        tps.set_toff_delay(0.0).await?;
+        tps.set_toff_fall(0.0).await?;
+
+        // power up with the pin-detected settings, not the NVM ones
+        tps.set_pin_detect_override(PinDetectOverride::from_raw(0xFFFF))
+            .await?;
+        tps.clear_faults().await
     }
 }

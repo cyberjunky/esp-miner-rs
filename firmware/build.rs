@@ -1,6 +1,7 @@
 //! Board number and family name of the selected `bitaxe-<number>` feature (`DevKit` and no number
 //! for `devkit`), for the firmware:
-//! `BOARD_VERSION` and `BOARD_NAME`; and the web assets of `web/`, gzipped into `OUT_DIR`, with
+//! `BOARD_VERSION`, `BOARD_NAME` and `BOARD_IMAGE`, the name of its release image
+//! (`esp-miner-rs-<BOARD_IMAGE>.bin`); and the web assets of `web/`, gzipped into `OUT_DIR`, with
 //! `WEB_ASSETS_VERSION`, their CRC-32.
 
 use std::{env, fs, path::Path};
@@ -30,6 +31,14 @@ fn main() {
         })
         .next()
         .unwrap_or_default();
+    // The LV08 is no Bitaxe: no board number of its own, and the update page must not offer it the
+    // image of the Hex, the 302 its stock firmware calls it.
+    if env::var_os("CARGO_FEATURE_LUCKY_LV08").is_some() {
+        println!("cargo:rustc-env=BOARD_VERSION=LV08");
+        println!("cargo:rustc-env=BOARD_NAME=LV08");
+        println!("cargo:rustc-env=BOARD_IMAGE=lucky-lv08");
+        return;
+    }
     let name = match version.parse::<u32>().unwrap_or(0) {
         _ if env::var_os("CARGO_FEATURE_DEVKIT").is_some() => "DevKit",
         100..=199 => "Max",
@@ -46,6 +55,7 @@ fn main() {
     };
     println!("cargo:rustc-env=BOARD_VERSION={version}");
     println!("cargo:rustc-env=BOARD_NAME={name}");
+    println!("cargo:rustc-env=BOARD_IMAGE=bitaxe-{version}");
 }
 
 /// `data` as a gzip file: header, deflate stream, CRC-32 and size.

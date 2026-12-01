@@ -179,6 +179,8 @@ bitaxe-1300 = [
     "tls",
     "vcore-tps546",
 ]
+# The Lucky Miner LV08 (see src/board.rs): not a Bitaxe, though its stock firmware calls it 302.
+lucky-lv08 = ["asic-bm1366", "ble", "datum", "display-oled", "fan-emc2302", "tls", "vcore-tps546"]
 # An ESP32-S3 module alone (no ASIC, regulator, fan or display): Wi-Fi, web interface, settings,
 # OTA and pool session, for development. Its parts only give the types the web interface uses;
 # none is driven.

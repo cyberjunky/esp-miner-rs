@@ -3,6 +3,11 @@
 //! parts (`asic-*`, `vcore-*`, ...), which the code below and the other modules select on.
 //!
 //! Pins are the same on every board (see `main`).
+//!
+//! Besides the Bitaxe boards, `lucky-lv08` is the Lucky Miner LV08: nine BM1366 in one voltage
+//! domain, fed by three TPS546 in parallel, with an EMC2302 and two TMP1075 like the Hex. Its stock
+//! firmware calls it board 302, the Hex's number: a Hex image on an LV08 would set its regulators
+//! to 3.6 V (three domains) for chips that take 1.2 V, so it has a name of its own.
 
 const BOARD_FEATURES: usize = cfg!(feature = "bitaxe-102") as usize
     + cfg!(feature = "bitaxe-201") as usize
@@ -26,6 +31,7 @@ const BOARD_FEATURES: usize = cfg!(feature = "bitaxe-102") as usize
     + cfg!(feature = "bitaxe-801") as usize
     + cfg!(feature = "bitaxe-1201") as usize
     + cfg!(feature = "bitaxe-1300") as usize
+    + cfg!(feature = "lucky-lv08") as usize
     + cfg!(feature = "devkit") as usize;
 const _: () = assert!(
     BOARD_FEATURES == 1,
@@ -34,8 +40,8 @@ const _: () = assert!(
      bitaxe-401, bitaxe-402, bitaxe-403, bitaxe-600, bitaxe-601, bitaxe-602, bitaxe-603, \
      bitaxe-650, bitaxe-701, bitaxe-702, bitaxe-801, bitaxe-1201, bitaxe-1300) or a family \
      name (bitaxe-max, bitaxe-ultra, bitaxe-hex, bitaxe-supra, bitaxe-gamma, bitaxe-gamma-duo, \
-     bitaxe-supra-hex, bitaxe-gamma-turbo, bitaxe-naja-duo, bitaxe-gamma-hex), or devkit (an \
-     ESP32-S3 module alone)"
+     bitaxe-supra-hex, bitaxe-gamma-turbo, bitaxe-naja-duo, bitaxe-gamma-hex), lucky-lv08, or \
+     devkit (an ESP32-S3 module alone)"
 );
 
 /// ASIC driver.
@@ -150,8 +156,10 @@ pub const EMC2302_ADDRESS: u8 = 0x2F;
 #[cfg(feature = "fan-emc2302")]
 pub const TMP1075_ADDRESSES: [u8; 2] = [0x4A, 0x4B];
 /// The ASIC temperature is the hotter TMP1075 board sensor plus this offset.
-#[cfg(feature = "fan-emc2302")]
+#[cfg(all(feature = "fan-emc2302", not(feature = "lucky-lv08")))]
 pub const TMP1075_OFFSET_C: f32 = 10.0;
+#[cfg(feature = "lucky-lv08")]
+pub const TMP1075_OFFSET_C: f32 = 5.0;
 
 /// Whether the EMC2103 PWM output is push-pull at 26 kHz, instead of open drain at the default
 /// base frequency.
@@ -229,7 +237,8 @@ pub const TPS546: crate::vcore::Tps546Config = crate::vcore::Tps546Config {
         feature = "bitaxe-702",
         feature = "bitaxe-801",
         feature = "bitaxe-1201",
-        feature = "bitaxe-1300"
+        feature = "bitaxe-1300",
+        feature = "lucky-lv08"
     ))
 ))]
 pub const TPS546: crate::vcore::Tps546Config = crate::vcore::Tps546Config {
@@ -301,6 +310,32 @@ pub const TPS546: crate::vcore::Tps546Config = crate::vcore::Tps546Config {
     iout_oc_fault: 160.0,
 };
 
+/// TPS546 settings of each of the LV08's three single-phase regulators, 12 V input, one voltage
+/// domain: those of its C firmware (ESP-Miner-LVXX), except VOUT_MAX, 1.4 V instead of 3 V, so
+/// that no setting can take the chips far above their 1.3 V maximum.
+#[cfg(feature = "lucky-lv08")]
+pub const TPS546: crate::vcore::Tps546Config = crate::vcore::Tps546Config {
+    phase: 0x00,
+    stack: crate::vcore::PhaseCount::Single,
+    sync: 0x10,
+    compensation: None,
+    vin_on: 11.5,
+    vin_off: 11.0,
+    vin_uv_warn: Some(11.0),
+    vin_ov_fault: 14.0,
+    vout_scale_loop: 0.25,
+    vout_min: 1.0,
+    vout_max: 1.4,
+    iout_oc_warn: 35.0,
+    iout_oc_fault: 40.0,
+};
+
+/// PMBus addresses of the TPS546 regulators, which share the core supply: the LV08's U2, U1 and U3.
+#[cfg(feature = "lucky-lv08")]
+pub const TPS546_ADDRESSES: [u8; 3] = [0x24, 0x7F, 0x14];
+#[cfg(all(feature = "vcore-tps546", not(feature = "lucky-lv08")))]
+pub const TPS546_ADDRESSES: [u8; 1] = [0x24];
+
 /// Power of the rest of the board, added to the TPS546 output power (W).
 #[cfg(any(
     feature = "bitaxe-207",
@@ -325,6 +360,16 @@ pub const POWER_OFFSET_W: f32 = 25.0;
 pub const POWER_OFFSET_W: f32 = 10.0;
 #[cfg(any(feature = "bitaxe-1201", feature = "devkit"))]
 pub const POWER_OFFSET_W: f32 = 0.0;
+#[cfg(feature = "lucky-lv08")]
+pub const POWER_OFFSET_W: f32 = 18.0;
+
+/// Power of the rest of the board while the regulators are off (paused), when it is far below
+/// [`POWER_OFFSET_W`] (W): the LV08 then only feeds the ESP32, the display and the fans, about 3 W
+/// at the plug with the fans at 30 %.
+#[cfg(feature = "lucky-lv08")]
+pub const POWER_OFFSET_IDLE_W: f32 = 3.0;
+#[cfg(all(feature = "vcore-tps546", not(feature = "lucky-lv08")))]
+pub const POWER_OFFSET_IDLE_W: f32 = POWER_OFFSET_W;
 
 /// ASIC difficulty (ticket mask) until a chain is up, which takes its own from its expected
 /// hashrate.
@@ -425,6 +470,8 @@ pub const ASIC_COUNT: u8 = 2;
     feature = "bitaxe-1300"
 ))]
 pub const ASIC_COUNT: u8 = 6;
+#[cfg(feature = "lucky-lv08")]
+pub const ASIC_COUNT: u8 = 9;
 
 #[cfg(any(
     feature = "bitaxe-102",
@@ -456,6 +503,8 @@ pub const MAX_POWER_W: u16 = 90;
 pub const MAX_POWER_W: u16 = 120;
 #[cfg(feature = "bitaxe-1300")]
 pub const MAX_POWER_W: u16 = 180;
+#[cfg(feature = "lucky-lv08")]
+pub const MAX_POWER_W: u16 = 140;
 
 #[cfg(any(
     feature = "bitaxe-302",
@@ -464,7 +513,8 @@ pub const MAX_POWER_W: u16 = 180;
     feature = "bitaxe-702",
     feature = "bitaxe-801",
     feature = "bitaxe-1201",
-    feature = "bitaxe-1300"
+    feature = "bitaxe-1300",
+    feature = "lucky-lv08"
 ))]
 pub const NOMINAL_VOLTAGE_V: u8 = 12;
 #[cfg(not(any(
@@ -474,7 +524,8 @@ pub const NOMINAL_VOLTAGE_V: u8 = 12;
     feature = "bitaxe-702",
     feature = "bitaxe-801",
     feature = "bitaxe-1201",
-    feature = "bitaxe-1300"
+    feature = "bitaxe-1300",
+    feature = "lucky-lv08"
 )))]
 pub const NOMINAL_VOLTAGE_V: u8 = 5;
 
@@ -488,7 +539,11 @@ pub const SWARM_COLOR: &str = "red";
     feature = "bitaxe-207"
 ))]
 pub const SWARM_COLOR: &str = "purple";
-#[cfg(any(feature = "bitaxe-302", feature = "bitaxe-303"))]
+#[cfg(any(
+    feature = "bitaxe-302",
+    feature = "bitaxe-303",
+    feature = "lucky-lv08"
+))]
 pub const SWARM_COLOR: &str = "orange";
 #[cfg(any(
     feature = "bitaxe-400",
@@ -547,11 +602,17 @@ pub const POWER_TARGET_W: u16 = 50;
 pub const POWER_TARGET_W: u16 = 140;
 #[cfg(feature = "devkit")]
 pub const POWER_TARGET_W: u16 = 0;
-#[cfg(feature = "bitaxe-1201")]
+#[cfg(feature = "lucky-lv08")]
+pub const POWER_TARGET_W: u16 = 140;
+#[cfg(any(feature = "bitaxe-1201", feature = "lucky-lv08"))]
 pub const POWER_MARGIN_W: u16 = 10;
 #[cfg(feature = "bitaxe-1300")]
 pub const POWER_MARGIN_W: u16 = 21;
-#[cfg(not(any(feature = "bitaxe-1201", feature = "bitaxe-1300")))]
+#[cfg(not(any(
+    feature = "bitaxe-1201",
+    feature = "bitaxe-1300",
+    feature = "lucky-lv08"
+)))]
 pub const POWER_MARGIN_W: u16 = 3;
 
 /// The least fan speed the self-test accepts (RPM), when the board sets one (else the

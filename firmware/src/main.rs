@@ -192,7 +192,7 @@ async fn main(spawner: Spawner) -> ! {
         // power enable (GPIO10) active high, off until then too.
         #[cfg(feature = "vcore-tps546")]
         let vcore = vcore::Vcore::new(
-            I2cDevice::new(i2c_bus),
+            || I2cDevice::new(i2c_bus),
             #[cfg(feature = "asic-enable")]
             Some(Output::new(
                 peripherals.GPIO10,

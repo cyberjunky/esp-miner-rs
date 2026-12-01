@@ -1819,11 +1819,11 @@ pub async fn update() -> Reply {
         let _ = write!(
             out,
             "<div class='card'><h2>Update</h2><p>Current Version: {}</p>\
-             <div id='github' data-repo='{RELEASES_REPO}' data-asset='esp-miner-rs-bitaxe-{}.bin'>\
+             <div id='github' data-repo='{RELEASES_REPO}' data-asset='esp-miner-rs-{}.bin'>\
              <h3>Latest Release: <button class='btn btn-small' onclick='githubAccess(checkRelease)'>Check</button></h3>\
              <div id='release'></div>\
              <h3>Firmware Integrity: <button id='verify-button' class='btn btn-small' onclick='githubAccess(verifyFirmware)'>Verify</button></h3>\
-             <p class='help'>Compares the SHA-256 of the running firmware with the official esp-miner-rs-bitaxe-{1}.bin of the same release.</p>\
+             <p class='help'>Compares the SHA-256 of the running firmware with the official esp-miner-rs-{1}.bin of the same release.</p>\
              <div id='verify'></div></div></div>\
              <div id='github-modal' class='modal hidden'><div class='card'><h3>Privacy Warning</h3>\
              <p>Please note, this will connect to <strong>github.com</strong> to look up official releases.</p>\
@@ -1842,7 +1842,7 @@ pub async fn update() -> Reply {
              <div class='card'><h3>Installed Firmware</h3><table class='data'><tr><th>Partition</th><th>Version</th>\
              <th>Build time</th><th>Space</th><th>Actions</th></tr>",
             api::VERSION,
-            env!("BOARD_VERSION"),
+            env!("BOARD_IMAGE"),
             checked(settings::with(|s| s.use_custom_www)),
             if super::www::has_files() {
                 ""
